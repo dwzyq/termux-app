@@ -107,9 +107,10 @@ jobs:
             KS=release.p12; KS_TYPE=PKCS12
           else
             echo "::warning::未配置 TERMUX_KEYSTORE_B64，使用一次性密钥（升级安装会冲突）"
+            EPHEMERAL_PW=$(openssl rand -hex 16)
             keytool -genkeypair -keystore release.jks -storetype PKCS12 \
               -alias termux -keyalg RSA -keysize 2048 -validity 10950 \
-              -storepass "Termux1183Build" -keypass "Termux1183Build" \
+              -storepass "$EPHEMERAL_PW" -keypass "$EPHEMERAL_PW" \
               -dname "CN=Termux 0.118.3 arm64 build, O=dwzyq, C=CN"
             KS=release.jks; KS_TYPE=PKCS12
           fi
@@ -117,7 +118,7 @@ jobs:
           "$BT/zipalign" -p -f 4 "$IN" aligned.apk
           "$BT/apksigner" sign \
             --ks "$KS" --ks-type "$KS_TYPE" --ks-key-alias termux \
-            --ks-pass "pass:$KEYSTORE_PASS" --key-pass "pass:$KEYSTORE_PASS" \
+            --ks-pass "pass:${KEYSTORE_PASS:-$EPHEMERAL_PW}" --key-pass "pass:${KEYSTORE_PASS:-$EPHEMERAL_PW}" \
             --out "$OUT" aligned.apk
 
           "$BT/apksigner" verify --print-certs "$OUT"

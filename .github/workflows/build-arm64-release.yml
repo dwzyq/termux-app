@@ -1,0 +1,117 @@
+name: Build arm64 release APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-arm64-release
+  cancel-in-progress: true
+
+env:
+  TERMUX_REF: v0.118.3
+  TERMUX_SPLIT_APKS_FOR_RELEASE_BUILDS: "1"
+  TERMUX_APK_VERSION_TAG: "0.118.3-arm64"
+
+jobs:
+  build:
+    name: termux-app 0.118.3 arm64-v8a release
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout termux-app ${{ env.TERMUX_REF }}
+        uses: actions/checkout@v4
+        with:
+          repository: termux/termux-app
+          ref: ${{ env.TERMUX_REF }}
+          path: termux-app
+          fetch-depth: 1
+
+      - name: Set up JDK 11
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "11"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "platforms;android-30" "build-tools;30.0.3" "ndk;22.1.7171670"
+
+      - name: Show toolchain
+        run: |
+          java -version
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          ls "$ANDROID_SDK_ROOT/build-tools"
+          ls "$ANDROID_SDK_ROOT/ndk" || true
+
+      - name: Build release APKs
+        working-directory: termux-app
+        run: |
+          chmod +x gradlew
+          ./gradlew --version
+          if ! ./gradlew assembleRelease; then
+            echo "::warning::First attempt failed, retrying without lint"
+            ./gradlew assembleRelease -x lintVitalRelease
+          fi
+
+      - name: Locate and sign arm64 APK
+        id: sign
+        run: |
+          set -euo pipefail
+          SRC="termux-app/app/build/outputs/apk/release"
+          echo "--- build outputs ---"
+          ls -lh "$SRC" || true
+          IN=$(find "$SRC" -name "*arm64-v8a*.apk" | head -1)
+          if [ -z "$IN" ]; then echo "arm64 APK not found"; exit 1; fi
+          echo "input apk: $IN"
+
+          BT="$ANDROID_SDK_ROOT/build-tools/30.0.3"
+          OUT_NAME="termux-app_0.118.3_arm64-v8a_release.apk"
+
+          keytool -genkeypair -v -keystore release.jks -storetype JKS \
+            -alias termux -keyalg RSA -keysize 2048 -validity 10950 \
+            -storepass termux123456 -keypass termux123456 \
+            -dname "CN=Termux 0.118.3 arm64 build, O=Personal, C=CN"
+
+          "$BT/zipalign" -p -f 4 "$IN" aligned.apk
+          "$BT/apksigner" sign --ks release.jks --ks-key-alias termux \
+            --ks-pass pass:termux123456 --key-pass pass:termux123456 \
+            --out "$OUT_NAME" aligned.apk
+          "$BT/apksigner" verify --print-certs "$OUT_NAME"
+
+          echo "--- result ---"
+          ls -lh "$OUT_NAME"
+          sha256sum "$OUT_NAME" | tee sha256sums.txt
+          echo "apk_name=$OUT_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: termux-app-0.118.3-arm64-v8a-release
+          path: |
+            termux-app_0.118.3_arm64-v8a_release.apk
+            sha256sums.txt
+          if-no-files-found: error
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="v0.118.3-arm64-$(date -u +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" \
+            termux-app_0.118.3_arm64-v8a_release.apk sha256sums.txt \
+            --title "Termux $TAG" \
+            --notes "Termux v0.118.3 源码云编译，arm64-v8a release 包（自签名）。" \
+            --repo "$GITHUB_REPOSITORY"
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"

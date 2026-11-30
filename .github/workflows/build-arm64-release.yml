@@ -34,6 +34,12 @@ jobs:
           fetch-depth: 1
 
       # Android SDK 工具需要 JDK 17+，必须在切换 JDK 11 之前完成
+      - name: Set up JDK 17 (for Android SDK tools)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
@@ -44,7 +50,7 @@ jobs:
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager --install "platforms;android-30" "build-tools;30.0.3" "ndk;22.1.7171670"
 
-      - name: Set up JDK 11
+      - name: Set up JDK 11 (Gradle 7.2 / AGP 4.2.2)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -63,6 +69,8 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew --version
+          # 先下载 bootstrap zip（native .incbin 需要），避免并行任务顺序问题
+          ./gradlew :app:downloadBootstraps
           if ! ./gradlew assembleRelease; then
             echo "::warning::First attempt failed, retrying without lint"
             ./gradlew assembleRelease -x lintVitalRelease

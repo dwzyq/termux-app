@@ -51,7 +51,13 @@ jobs:
           SKIP_JDK_VERSION_CHECK: "1"
         run: |
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager --install "platform-tools" "platforms;android-30" "build-tools;30.0.2" "build-tools;30.0.3" "ndk;22.1.7171670"
+          # build-tools 30.0.2 是 AGP 4.2.2 的默认版本，不预装会在构建中自动下载并导致 SDK 解析失败
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-30" \
+            "build-tools;30.0.2" \
+            "build-tools;30.0.3" \
+            "ndk;22.1.7171670"
 
       - name: Set up JDK 11 (Gradle 7.2 / AGP 4.2.2)
         uses: actions/setup-java@v4
@@ -72,42 +78,52 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew --version
-          # 先下载 bootstrap zip（native .incbin 需要），避免并行任务顺序问题
+          # 先下载 bootstrap zip（native .incbin 需要），避免任务顺序问题
           ./gradlew :app:downloadBootstraps
           if ! ./gradlew assembleRelease; then
             echo "::warning::First attempt failed, retrying without lint"
             ./gradlew assembleRelease -x lintVitalRelease
           fi
 
-      - name: Locate and sign arm64 APK
-        id: sign
+      - name: Sign arm64 APK
+        env:
+          KEYSTORE_B64: ${{ secrets.TERMUX_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.TERMUX_KEYSTORE_PASS }}
         run: |
           set -euo pipefail
           SRC="termux-app/app/build/outputs/apk/release"
           echo "--- build outputs ---"
           ls -lh "$SRC" || true
           IN=$(find "$SRC" -name "*arm64-v8a*.apk" | head -1)
-          if [ -z "$IN" ]; then echo "arm64 APK not found"; exit 1; fi
+          test -n "$IN" || { echo "arm64 APK not found"; exit 1; }
           echo "input apk: $IN"
 
           BT="$ANDROID_SDK_ROOT/build-tools/30.0.3"
-          OUT_NAME="termux-app_0.118.3_arm64-v8a_release.apk"
+          OUT="termux-app_0.118.3_arm64-v8a_release.apk"
 
-          keytool -genkeypair -v -keystore release.jks -storetype JKS \
-            -alias termux -keyalg RSA -keysize 2048 -validity 10950 \
-            -storepass termux123456 -keypass termux123456 \
-            -dname "CN=Termux 0.118.3 arm64 build, O=Personal, C=CN"
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            echo "使用仓库 Secret 中的固定签名密钥"
+            printf '%s' "$KEYSTORE_B64" | base64 -d > release.p12
+            KS=release.p12; KS_TYPE=PKCS12
+          else
+            echo "::warning::未配置 TERMUX_KEYSTORE_B64，使用一次性密钥（升级安装会冲突）"
+            keytool -genkeypair -keystore release.jks -storetype PKCS12 \
+              -alias termux -keyalg RSA -keysize 2048 -validity 10950 \
+              -storepass "Termux1183Build" -keypass "Termux1183Build" \
+              -dname "CN=Termux 0.118.3 arm64 build, O=dwzyq, C=CN"
+            KS=release.jks; KS_TYPE=PKCS12
+          fi
 
           "$BT/zipalign" -p -f 4 "$IN" aligned.apk
-          "$BT/apksigner" sign --ks release.jks --ks-key-alias termux \
-            --ks-pass pass:termux123456 --key-pass pass:termux123456 \
-            --out "$OUT_NAME" aligned.apk
-          "$BT/apksigner" verify --print-certs "$OUT_NAME"
+          "$BT/apksigner" sign \
+            --ks "$KS" --ks-type "$KS_TYPE" --ks-key-alias termux \
+            --ks-pass "pass:$KEYSTORE_PASS" --key-pass "pass:$KEYSTORE_PASS" \
+            --out "$OUT" aligned.apk
 
+          "$BT/apksigner" verify --print-certs "$OUT"
           echo "--- result ---"
-          ls -lh "$OUT_NAME"
-          sha256sum "$OUT_NAME" | tee sha256sums.txt
-          echo "apk_name=$OUT_NAME" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT"
+          sha256sum "$OUT" | tee sha256sums.txt
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -123,10 +139,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG="v0.118.3-arm64-$(date -u +%Y%m%d-%H%M%S)"
+          TAG="v0.118.3-arm64-$(date -u +%Y%m%d-%H%M)"
           gh release create "$TAG" \
             termux-app_0.118.3_arm64-v8a_release.apk sha256sums.txt \
-            --title "Termux $TAG" \
-            --notes "Termux v0.118.3 源码云编译，arm64-v8a release 包（自签名）。" \
+            --title "Termux v0.118.3 arm64-v8a release" \
+            --notes "由 termux/termux-app 标签 v0.118.3 源码云编译，release 构建 + arm64-v8a 单 ABI，已用固定密钥自签名（可直接覆盖安装后续编译版本）。" \
             --repo "$GITHUB_REPOSITORY"
-          echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
+          echo "下载：https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
+          cat sha256sums.txt >> "$GITHUB_STEP_SUMMARY"
